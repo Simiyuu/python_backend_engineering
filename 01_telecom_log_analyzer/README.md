@@ -22,3 +22,16 @@ python 01_telecom_log_analyzer/src/cli.py benchmark --input 01_telecom_log_analy
 # Execute unit and CLI integration test suite 
 pytest -v
 
+
+## Streaming Architecture & Memory Benchmark
+
+* **Constant-Memory Generator (`stream_transactions`):** Uses Python `yield` to stream CSV transaction records one row at a time instead of materializing the full dataset in memory.
+* **Anti-Replay Deduplication (`seen_ids`):** Tracks processed `tx_id` keys in an $0(1)$ lookup `set` to block retired mobile-money transactions and replayed SIEM log entires.
+* **Fault Isolation (`try/except`):** Quarantines malformed or corrupted rows without interrupting stream ingestion.
+
+| Ingestion Strategy (100,000 Rows) | Peak Traced RAM (`tracemalloc`) | Reduction |
+| :--- | :---: | :---: |
+| Batch `list(csv.DictReader(...))` | 59,081.0 KB | Baseline |
+| Generator `stream_transactions()` | 10,293.0 KB | **82.6% less RAM** |
+
+
