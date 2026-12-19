@@ -45,14 +45,14 @@ class TransferRequest:
     currency: str 
     reference: str = ""
 
-    def __post_init_(self) -> None:
+    def __post_init__(self) -> None:
         if not self.idempotency_key or not self.idempotency_key.strip():
             raise InvalidTransferError("idempotency_key must be non-empty")
         if not self.from_account_id or not self.to_account_id:
             raise InvalidTransferError("account IDs must be non-empty")
         if self.from_account_id == self.to_account_id:
-            raise InvalidTransferError("cannot transfer to the same account")
-        if isinstance(self.amount_minor, bool) or not ininstance(self.amount_minor, int):
+            raise InvalidTransferError("from_account__id and to_account_id must differ.")
+        if isinstance(self.amount_minor, bool) or not isinstance(self.amount_minor, int):
             raise InvalidTransferError("amount_minor must be an int")
         if self.amount_minor <= 0:
             raise InvalidTransferError("amount_minor must be > 0")
@@ -201,7 +201,7 @@ class IdempotentLedger:
                 idempotency_key,
                 request_hash,
                 IdempotencyStatus.FAILED.value,
-                json.dumps(payload).
+                json.dumps(payload),
                 now, 
                 now,
             ),
@@ -491,17 +491,160 @@ class IdempotentLedger:
         }
 
 if __name__ == "__main__":
-    with IdempotentLedger(":memory:") as ledger:
-        ledger.create_account("wallet_a", "KES", 10000)
-        ledger.create_account("wallet_b", "KES", 2000)
-        req = TransferRequest("req-001", "wallet_a", "wallet_b", 2500, "kes", "airtime")
-        first = ledger.transfer(req)
-        second = ledger.transfer(req)
-        assert not first.replayed and second.replayed
-        assert first.tx_id == second.tx_id
-        assert ledger.get_balance("wallet_a") == 7500
-        assert ledger.get_balance("wallet_b") == 4500
-        inv = ledger.verify_invariants()
-        assert inv["ok"]
-        print(f"Engine OK: tx={first.tx_id} invariants={inv}")
+    import tempfile
+    from pathlib import Path
+
+    def expect_error(exc_type, fn, contains=None):
+        try:
+            fn()
+        except exc_type as exc:
+            if contains is not None:
+                assert contains in str(exc), f"Expected {contains!r} in {exc!r}"
+            return exc
+        raise AssertionError(f"Expected {exc_type.__name__} to be raised")
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        db_path = str(Path(tmpdir) / "ledger_test.db")
+        ledger = IdempotentLedger(db_path)
+        try:
+            # 1. Setup accounts (integr minor units, e.g. cents)
+            ledger.create_account("alice", "KES", initial_balance_minor=100_000)
+            ledger.create_account("bob", "KES", initial_balance_minor=20_000)
+            ledger.create_account("carol", "USD", initial_balance_minor=50_000)
+            before_alice = len(ledger.get_entries("alice"))
+            before_bob = len(ledger.get_entries("bob"))
+            print("[1] Accounts created: alice=100000 KES, bob=20000 KES, carol=50000 USD")
+
+            # 2. First transfer (atomic double-entry write)
+            req = TransferRequest(
+                idempotency_key="pay-001",
+                from_account_id="alice",
+                to_account_id="bob",
+                amount_minor=25_000,
+                currency="KES",
+                reference="INV-1001",
+            )
+            first = ledger.transfer(req)
+            assert first.replayed is False
+            assert first.from_balance_after == 75_000
+            assert first.to_balance_after == 45_000
+            assert ledger.get_balance("alice") == 75_000
+            assert ledger.get_balance("bob") == 45_000 
+            assert len(ledger.get_entries("alice")) == before_alice + 1
+            assert len(ledger.get_entries("bob")) == before_bob + 1
+            ledger.verify_invariants()
+            print(f"[2] Transfer OK:        tx={first.tx_id} | replayed={first.replayed} | alice=75000 bob=45000")
+
+            # 3. Exact idempotent replay (same key, identical payload)
+            second = ledger.transfer(req)
+            assert first.tx_id == second.tx_id
+            assert second.replayed is True
+            assert second.from_balance_after == 75_000
+            assert second.to_balance_after == 45_000
+            assert len(ledger.get_entries("alice")) == before_alice + 1
+            assert len(ledger.get_entries("bob")) == before_bob + 1
+            ledger.verify_invariants()
+            print(f"[3] Replay OK:          tx_id{second.tx_id} | replayed={second.replayed} | no double-debit")
+
+            # 4. Idempotency key conflict (same key, mutated payload)
+            conflict_req = TransferRequest(
+                idempotency_key="pay-001",
+                from_account_id="alice",
+                to_account_id="bob",
+                amount_minor=30_000,
+                currency="KES",
+                reference="INV-1001",
+            )
+            conflict_exc = expect_error(
+                IdempotencyConflictError,
+                lambda: ledger.transfer(conflict_req),
+            )
+            assert ledger.get_balance("alice") == 75_000
+            assert ledger.get_balance("bob") == 45_000
+            print(f"[4] Conflict OK:      raised {type(conflict_exc).__name__}")
+
+            # 5. Terminal FAILED caching + replay (InsufficientFundsError)
+            insuff_req = TransferRequest(
+                idempotency_key="pay-fail-001",
+                from_account_id="alice",
+                to_account_id="bob",
+                amount_minor=999_000,
+                currency="KES",
+                reference="INV-FAIL",
+            )
+            first_fail = expect_error(
+                InsufficientFundsError,
+                lambda: ledger.transfer(insuff_req),
+            )
+            replayed_fail = expect_error(
+                InsufficientFundsError,
+                lambda: ledger.transfer(insuff_req),
+                contains="[REPLAYED]",
+            )
+            assert ledger.get_balance("alice") == 75_000
+            assert ledger.get_balance("bob") == 45_000
+            assert len(ledger.get_entries("alice")) == before_alice + 1
+            assert len(ledger.get_entries("bob")) == before_bob + 1
+            ledger.verify_invariants()
+            print(f"[5] Failed replay OK: {first_fail} -> {replayed_fail}")
+
+            # 6. Domain guardrails (currency mismatch, missing account, invalid transfer)
+            mismatch_req = TransferRequest(
+                idempotency_key="pay-bad-ccy",
+                from_account_id="alice",
+                to_account_id="carol",
+                amount_minor=1_000,
+                currency="KES",
+                reference="BAD-CCY",
+            )
+            expect_error(CurrencyMismatchError, lambda: ledger.transfer(mismatch_req))
+
+            missing_req = TransferRequest(
+                idempotency_key="pay-missing",
+                from_account_id="alice",
+                to_account_id="ghost",
+                amount_minor=1_000,
+                currency="KES",
+                reference="MISSING-ACCT",
+            )
+            expect_error(AccountNotFoundError, lambda: ledger.transfer(missing_req))
+
+            expect_error(
+                InvalidTransferError,
+                lambda: ledger.transfer(
+                    TransferRequest(
+                        idempotency_key="pay-self",
+                        from_account_id="alice",
+                        to_account_id="alice",
+                        amount_minor=1_000,
+                        currency="KES",
+                        reference="SELF-TRANSFER",
+                    )
+                ),
+            )
+            ledger.verify_invariants()
+            print("[6] Guardrails OK:         CurrencyMismatch, AccountNotFound, InvalidTransfer")
+        finally:
+            ledger.close()
+
+        # 7. Crash recovery / WAL-mode persistence across restart
+        recovered = IdempotentLedger(db_path)
+        try:
+            assert recovered.get_balance("alice") == 75_000
+            assert recovered.get_balance("bob") == 45_000
+            post_restart = recovered.transfer(req)
+            assert post_restart.tx_id == first.tx_id 
+            assert post_restart.replayed is True
+            expect_error(
+                InsufficientFundsError,
+                lambda: recovered.transfer(insuff_req),
+                contains="[REPLAYED]",
+            )
+            recovered.verify_invariants()
+            print(f"[7] Recovery OK:           persisted across restart (tx={post_restart.tx_id})")
+        finally:
+            recovered.close()
+
+    print("04_idempotent_ledger FULL SUITE OK")
+
 
