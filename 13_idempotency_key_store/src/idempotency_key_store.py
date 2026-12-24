@@ -44,7 +44,7 @@ CREATE TABLE IF NOT EXISTS idempotency_keys (
         OR (
             status = 'COMPLETED'
             AND response_status IS NOT NULL 
-            AND response_body IS NOT 
+            AND response_body IS NOT NULL
             AND response_headers IS NOT NULL
         )
     )
@@ -186,6 +186,210 @@ class IdempotencyKeyStore:
                 (scope, idempotency_key),
             ).fetchone()
             return self._row_to_record(row) if row is not None else None
+
+    def begin(
+        self,
+        scope: str,
+        idempotency_key: str,
+        request_hash: str,
+        owner: str,
+        *,
+        ttl_seconds: float = 86400.0,
+        lock_ttl_seconds: float = 30.0,
+    ) -> AcquireResult:
+        """Atomically claim a key, replay a cached response, or report in-flight."""
+        if not scope.strip():
+            raise ValueError("scope must not be empty")
+        if not idempotency_key.strip():
+            raise ValueError("idempotency_key must not be empty")
+        if not request_hash.strip():
+            raise ValueError("request_hash must not be empty")
+        if not owner.strip():
+            raise ValueError("owner must not be empty")
+        if ttl_seconds <= 0:
+            raise ValueError("ttl_seconds must be > 0")
+        if lock_ttl_seconds <= 0:
+            raise ValueError("lock_ttl_seconds must be > 0")
+
+        now = float(self._clock())
+        lock_expires_at = now + lock_ttl_seconds
+        expires_at = now + ttl_seconds
+
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                row = self._conn.execute(
+                    """
+                    SELECT *
+                    FROM idempotency_keys
+                    WHERE scope = ? AND idempotency_key = ?
+                    """,
+                    (scope, idempotency_key),
+                ).fetchone()
+
+                if row is None:
+                    self._conn.execute(
+                        """
+                        INSERT INTO idempotency_keys (
+                            scope, idempotency_key, request_hash, status,
+                            lock_owner, fence_token, lock_expires_at, attempts,
+                            response_status, response_body, response_headers,
+                            created_at, updated_at, expires_at
+                        )
+                        VALUES (?, ?, ?, ?, ?, 1, ?, 1, NULL, NULL, NULL, ?, ?, ?)
+                        """,
+                        (
+                            scope,
+                            idempotency_key,
+                            request_hash,
+                            STATUS_IN_PROGRESS,
+                            owner,
+                            lock_expires_at,
+                            now,
+                            now,
+                            expires_at,
+                        ),
+                    )
+                    self._conn.execute("COMMIT")
+                    return AcquireResult(
+                        outcome=OUTCOME_ACQUIRED,
+                        scope=scope,
+                        idempotency_key=idempotency_key,
+                        request_hash=request_hash,
+                        fence_token=1,
+                        recovered=False,
+                        attempts=1,
+                    )
+                
+                key_expired = row["expires_at"] <= now and (
+                    row["status"] == STATUS_COMPLETED 
+                    or row["lock_expires_at"] <= now
+                )
+                if key_expired:
+                    new_token = row["fence_token"] + 1
+                    self._conn.execute(
+                        """
+                        UPDATE idempotency_keys
+                        SET request_hash = ?,
+                            status = ?,
+                            lock_owner = ?,
+                            fence_token = ?,
+                            lock_expires_at = ?,
+                            attempts = 1,
+                            response_status = NULL,
+                            response_body = NULL,
+                            responser_headers = NULL,
+                            created-at = ?,
+                            updated_at = ?
+                            expires_at = ?,
+                        WHERE scope = ? AND idempotency_key = ?
+                        """,
+                        (
+                            request_hash,
+                            STATUS_IN_PROGRESS,
+                            owner,
+                            new_token,
+                            lock_expires_at,
+                            now,
+                            now,
+                            expires_at,
+                            scope,
+                            idempotency_key,
+                        ),
+                    )
+                    self._conn.execute("COMMIT")
+                    return AcquireResult(
+                        outcome=OUTCOME_ACQUIRED,
+                        scope=scope,
+                        idempotency_key=idempotency_key,
+                        request_hash=request_hash,
+                        fence_token=new_token,
+                        recovered=False,
+                        attempts=1,
+                    )
+
+                if row["request_hash"] != request_hash:
+                    raise IdempotencyMismatchError(
+                        f"Key {idempotency_key!r} reused with a different request payload"
+                    )
+
+                if row["status"] == STATUS_COMPLETED:
+                    cached = CachedResponse(
+                        status_code=row["response_status"],
+                        body=row["response_body"],
+                        headers=json.loads(row["response_headers"]),
+                    )
+                    self._conn.execute("COMMIT")
+                    return AcquireResult(
+                        outcome=OUTCOME_REPLAY,
+                        scope=scope,
+                        idempotency_key=idempotency_key,
+                        request_hash=request_hash,
+                        fence_token=None,
+                        recovered=False,
+                        attempts=row["attempts"],
+                        response=cached,
+                    )
+
+                if row["lock_expires_at"] > now:
+                    retry_after = max(0.0, row["lock_expires_at"] - now)
+                    self._conn.execute("COMMIT")
+                    return AcquireResult(
+                        outcome=OUTCOME_IN_PROGRESS,
+                        scope=scope,
+                        idempotency_key=idempotency_key,
+                        request_hash=request_hash,
+                        fence_token=None,
+                        recovered=False,
+                        attempts=row["attempts"],
+                        retry_after=retry_after,
+                    )
+
+                new_token = row["fence_token"] + 1
+                new_attempts = row["attempts"] + 1
+                cur = self._conn.execute(
+                    """
+                    UPDATE idempotency_keys
+                    SET lock_owner = ?,
+                        fence_token = ?,
+                        lock_expires_at = ?,
+                        attempts = ?,
+                        updated_at = ?,
+                        expires_at = ?
+                    WHERE scope = ?
+                      AND idempotency_key = ?
+                      AND status = ?
+                      AND fence_token = ?
+                    """,
+                    (
+                        owner,
+                        new_token,
+                        lock_expires_at,
+                        new_attempts,
+                        now,
+                        expires_at,
+                        scope,
+                        idempotency_key,
+                        STATUS_IN_PROGRESS,
+                        row["fence_token"],
+                    ),
+                )
+                if cur.rowcount != 1:
+                    raise IdempotencyError("Concurrent modification while recovering stale lock")
+                self._conn.execute("COMMIT")
+                return AcquireResult(
+                    outcome=OUTCOME_ACQUIRED,
+                    scope=scope,
+                    idempotency_key=idempotency_key,
+                    request_hash=request_hash,
+                    fence_token=new_token,
+                    recovered=True,
+                    attempts=new_attempts,
+                )
+            except Exception:
+                if self._conn.in_transaction:
+                    self._conn.execute("ROLLBACK")
+                raise
 
     def close(self) -> None:
         with self._lock:
