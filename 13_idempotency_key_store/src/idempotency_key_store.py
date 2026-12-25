@@ -278,10 +278,10 @@ class IdempotencyKeyStore:
                             attempts = 1,
                             response_status = NULL,
                             response_body = NULL,
-                            responser_headers = NULL,
-                            created-at = ?,
-                            updated_at = ?
-                            expires_at = ?,
+                            response_headers = NULL,
+                            created_at = ?,
+                            updated_at = ?,
+                            expires_at = ?
                         WHERE scope = ? AND idempotency_key = ?
                         """,
                         (
