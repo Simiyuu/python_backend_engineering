@@ -169,7 +169,7 @@ class IdempotencyKeyStore:
             attempts=row["attempts"],
             response=response,
             created_at=row["created_at"],
-            update_at=row["updated_at"],
+            updated_at=row["updated_at"],
             expires_at=row["expires_at"],
         )
 
@@ -390,6 +390,138 @@ class IdempotencyKeyStore:
                 if self._conn.in_transaction:
                     self._conn.execute("ROLLBACK")
                 raise
+
+    def complete(
+        self,
+        scope: str,
+        idempotency_key: str,
+        fence_token: int,
+        status_code: int,
+        body: str,
+        headers: dict[str, str] | None = None,
+        ttl_seconds: float | None = None,
+    ) -> IdempotencyRecord:
+        if not isinstance(fence_token, int) or isinstance(fence_token, bool) or fence_token < 1:
+            raise ValueError("fence_token must be a positive integer")
+        if not isinstance(status_code, int) or isinstance(status_code, bool) or not (100 <= status_code <= 599):
+            raise ValueError("status_code must be an HTTP status code between 100 and 599")
+        if ttl_seconds is not None and ttl_seconds <= 0:
+            raise ValueError("ttl_seconds must be positive")
+
+        now = float(self._clock())
+        headers_json = json.dumps(dict(headers) if headers else {}, sort_keys=True)
+
+        self._conn.execute("BEGIN IMMEDIATE")
+        try: 
+            row = self._conn.execute(
+                "SELECT * FROM idempotency_keys WHERE scope = ? AND idempotency_key = ?",
+                (scope, idempotency_key),
+            ).fetchone()
+
+            if row is None:
+                raise StaleLockError(
+                    f"No active idempotency lock for ({scope!r}, {idempotency_key!r})"
+                )
+            if row["status"] != STATUS_IN_PROGRESS:
+                raise StaleLockError(
+                    f"Cannot complete key in status {row['status']!r}"
+                )
+            if row["fence_token"] != fence_token:
+                raise StaleLockError(
+                    f"Stale fence token: expected {row['fence_token']}, got {fence_token}"
+                )
+
+            expires_at = (now + ttl_seconds) if ttl_seconds is not None else row["expires_at"]
+            cur = self._conn.execute(
+                """
+                UPDATE idempotency_keys
+                SET status = ?,
+                    lock_owner = NULL,
+                    lock_expires_at = NULL,
+                    response_status = ?,
+                    response_body = ?,
+                    response_headers = ?,
+                    updated_at = ?,
+                    expires_at = ?
+                WHERE scope = ?
+                  AND idempotency_key = ?
+                  AND status = ?
+                  AND fence_token = ?
+                """,
+                (
+                    STATUS_COMPLETED,
+                    status_code,
+                    body,
+                    headers_json,
+                    now,
+                    expires_at,
+                    scope,
+                    idempotency_key,
+                    STATUS_IN_PROGRESS,
+                    fence_token,
+                ),
+            )
+            if cur.rowcount != 1:
+                raise StaleLockError(
+                    "Concurrent modification while completing idempotency key"
+                )
+
+            updated = self._conn.execute(
+                "SELECT * FROM idempotency_keys WHERE scope = ? AND idempotency_key = ?",
+                (scope, idempotency_key),
+            ).fetchone()
+            self._conn.execute("COMMIT")
+            return self._row_to_record(updated)
+        except Exception:
+            if self._conn.in_transaction:
+                self._conn.execute("ROLLBACK")
+            raise
+
+    def abort(
+        self,
+        scope: str,
+        idempotency_key: str,
+        fence_token: int,
+    ) -> bool:
+        if not isinstance(fence_token, int) or isinstance(fence_token, bool) or fence_token < 1:
+            raise ValueError("fence_token must be a positivr integer")
+
+        self._conn.execute("BEGIN IMMEDIATE")
+        try:
+            cur = self._conn.execute(
+                """
+                DELETE FROM idempotency_keys
+                WHERE scope = ?
+                  AND idempotency_key = ?
+                  AND status = ?
+                  AND fence_token = ?
+                """,
+                (scope, idempotency_key, STATUS_IN_PROGRESS, fence_token),
+            )
+            deleted = cur.rowcount == 1
+            self._conn.execute("COMMIT")
+            return deleted 
+        except Exception:
+            if self._conn.in_transaction:
+                self._conn.execute("ROLLBACK")
+            raise 
+
+    def purge_expired(self, before: float | None = None) -> int:
+        cutoff = float(self._clock()) if before is None else float(before)
+
+        self._conn.execute("BEGIN IMMEDIATE")
+        try:
+            cur = self._conn.execute(
+                "DELETE FROM idempotency_keys WHERE expires_at <= ?",
+                (cutoff,),
+            )
+            deleted = max(cur.rowcount, 0)
+            self._conn.execute("COMMIT")
+            return deleted 
+        except Exception:
+            if self._conn.in_transaction:
+                self._conn.execute("ROLLBACK")
+            raise 
 
     def close(self) -> None:
         with self._lock:
