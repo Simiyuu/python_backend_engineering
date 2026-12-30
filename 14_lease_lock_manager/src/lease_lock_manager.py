@@ -1,0 +1,169 @@
+from __future__ import annotations
+
+import sqlite3
+import time 
+import uuid 
+from contextlib import contextmanager 
+from dataclasses import dataclass
+from pathlib import Path 
+from typing import Callable, Iterator, Optional, Union 
+
+class LeaseLockError(Exception):
+    """Base exception for all lease lock manager errors."""
+
+class LockAlreadyHeldError(LeaseLockError):
+    """Raised when a resource lease is actively held by another owner."""
+
+class InvalidLeaseError(LeaseLockError):
+    """Raised for invalid lease arguments such as empty keys or non-positive TTLs."""
+
+@dataclass(frozen=True)
+class LeaseRecord:
+    """Immutable snapshot of a resourcelease row."""
+
+    resource_key: str
+    owner_id: str 
+    fencing_token: int 
+    acquired_at: float 
+    expires_at: float 
+    renew_count: int 
+
+@dataclass(frozen=True)
+class AcquireResult:
+    """Outcome of a lease acquisition attempt."""
+
+    acquired: bool
+    lease: Optional[LeaseRecord]
+    reason: str
+
+SCHEMA_SQL = """
+CREATE TABLE IF NOT EXISTS lease_sequences (
+    resource_key TEXT PRIMARY KEY,
+    last_token   INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS leases (
+    resource_key  TEXT PRIMARY KEY,
+    owner_id      TEXT NOT NULL,
+    fencing_token INTEGER NOT NULL,
+    acquired_at   REAL NOT NULL,
+    expires_at    REAL NOT NULL,
+    renew_count   INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE INDEX IF NOT EXISTS idx_lease_expires_at
+   ON leases (expires_at);
+"""
+
+class LeaseLockManager:
+    def __init__(
+        self,
+        db_path: Union[str, Path],
+        *,
+        default_ttl_seconds: float = 30.0,
+        busy_timeout_ms: int = 5000,
+        clock: Callable[[], float] = time.time,
+    ) -> None:
+        raw_path = str(db_path)
+        if not raw_path or raw_path == ":memory:":
+            raise InvalidLeaseError(
+                "db_path must be a filesystem path (':memory:' creates isolated connections)"
+            )
+        if default_ttl_seconds <= 0:
+            raise InvalidLeaseError("default_ttl_seconds must be greater than 0")
+        if busy_timeout_ms < 0:
+            raise InvalidLeaseError("busy_timeout_ms cannot be negative")
+
+        self.db_path = raw_path
+        self.default_ttl_seconds = float(default_ttl_seconds)
+        self.busy_timeout_ms = busy_timeout_ms
+        self._clock = clock 
+        self._init_schema()
+
+    def _connect(self) -> sqlite3.Connection:
+        conn =sqlite3.connect(
+            self.db_path,
+            timeout=max(self.busy_timeout_ms / 1000.0, 0.1),
+            isolation_level=None,
+        )
+        conn.row_factory = sqlite3.Row
+        conn.execute(f"PRAGMA busy_timeout = {self.busy_timeout_ms}")
+        conn.execute(f"PRAGMA journal_mode = WAL")
+        conn.execute(f"PRAGMA foreign_keys = ON")
+        return conn
+
+    def _init_schema(self) -> None:
+        conn = self._connect()
+        try:
+            conn.executescript(SCHEMA_SQL)
+        finally:
+            conn.close()
+
+    @contextmanager
+    def _immediate_tx(self) -> Iterator[sqlite3.Connection]:
+        conn = self._connect()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            yield conn
+            conn.execute("COMMIT")
+        except Exception:
+            if conn.in_transaction:
+                conn.execute("ROLLBACK")
+            raise
+        finally:
+            conn.close()
+
+    @staticmethod
+    def _validate_resource_and_owner(
+        resource_key: str, owner_id: str 
+    ) -> tuple[str, str]:
+        if not resource_key or not resource_key.strip():
+            raise InvalidLeaseError("resource_key must be a non-empty string")
+        if not owner_id or not owner_id.strip():
+            raise InvalidLeaseError("owner_id must be a non-empty string")
+        return resource_key.strip(), owner_id.strip()
+
+    def _resolve_ttl(self, ttl_seconds: Optional[float]) -> float:
+        ttl = self.default_ttl_seconds if ttl_seconds is None else float(ttl_seconds)
+        if ttl <= 0:
+            raise InvalidLeaseError("ttl_seconds must be greater than 0")
+        return ttl 
+
+    @staticmethod
+    def _next_token(conn: sqlite3.Connection, resource_key: str) -> int:
+        row = conn.execute(
+            "SELECT last_token FROM lease_sequences WHERE resource_key = ?",
+            (resource_key,),
+        ).fetchone()
+        if row is None:
+            next_val = 1
+            conn.execute(
+                "INSERT INTO lease_sequences (resource_key, last_token) VALUES (?, ?)",
+                (resource_key, next_val),
+            )
+            return next_val 
+
+        next_val = int(row["last_token"]) + 1
+        conn.execute(
+            "UPDATE lease_sequences SET last_token = ? WHERE resource_key = ?",
+            (next_val, resource_key),
+        )
+        return next_val 
+
+    @staticmethod
+    def _row_to_record(row: sqlite3.Row) -> LeaseRecord:
+        return LeaseRecord(
+            resource_key=str(row["resouce_key"]),
+            owner_id=str(row["owner_id"]),
+            fencing_token=int(row["fencing_token"]),
+            acquired_at=float(row["acquired-at"]),
+            expires_at=float(row["expires_at"]),
+            renew_count=int(row["renew_count"]),
+        )
+
+    @staticmethod
+    def generate_owner_id(prefix: str = "worker") -> str:
+        """Create a unique owner identifier for a lock-holding worker instance."""
+        clean_prefix = prefix.strip() or "worker"
+        return f"{clean_prefix}-{uuid.uuid4().hex[:12]}"
+        
