@@ -14,6 +14,9 @@ class LeaseLockError(Exception):
 class LockAlreadyHeldError(LeaseLockError):
     """Raised when a resource lease is actively held by another owner."""
 
+class StaleFenceError(LeaseLockError):
+    """Raised when an operation presents an expired or superseded fencing token."""
+
 class InvalidLeaseError(LeaseLockError):
     """Raised for invalid lease arguments such as empty keys or non-positive TTLs."""
 
@@ -252,3 +255,156 @@ class LeaseLockManager:
             return None if row is None else self._row_to_record(row)
         finally:
             conn.close()
+
+    @staticmethod
+    def _validate_token(fencing_token: int) -> int:
+        if (
+            isinstance(fencing_token, bool)
+            or not isinstance(fencing_token, int)
+            or fencing_token <= 0
+        ):
+            raise InvalidLeaseError("fencing_token must be a positive integer")
+        return fencing_token 
+
+    @staticmethod
+    def _assert_active_fence(
+        row: Optional[sqlite3.Row],
+        key: str,
+        owner: str,
+        token: int,
+        now: float,
+    ) -> LeaseRecord:
+        if row is None:
+            raise StaleFenceError(f"No active lease for resource '{key}'")
+        record = LeaseLockManager._row_to_record(row)
+        if record.expires_at <= now:
+            raise StaleFenceError(
+                f"Lease for '{key}' expired at {record.expires_at} (now={now})"
+            )
+        if record.owner_id != owner or record.fencing_token != token:
+            raise StaleFenceError(
+                f"Fence mismatch for '{key}': expected owner='{record.owner_id}', "
+                f"token={record.fencing_token}; got owner='{owner}', token={token}"
+            )
+        return record
+
+    def verify_fence(
+        self,
+        resource_key: str,
+        owner_id: str,
+        fencing_token: int,
+    ) -> LeaseRecord:
+        """Confirm that owner_id still holds an unexpired lease at fencing_token."""
+        key, owner = self._validate_resource_and_owner(resource_key, owner_id)
+        token = self._validate_token(fencing_token)
+
+        conn = self._connect()
+        try:
+            now = float(self._clock())
+            row = conn.execute(
+                "SELECT * FROM leases WHERE resource_key = ?",
+                (key,),
+            ).fetchone()
+            return self._assert_active_fence(row, key, owner, token, now)
+        finally:
+            conn.close()
+
+    def renew(
+        self,
+        resource_key: str,
+        owner_id: str,
+        fencing_token: int,
+        *,
+        ttl_seconds: Optional[float] = None,
+    ) -> LeaseRecord:
+        """Extend an active lease's expiry without changing its fencing token."""
+        key, owner = self._validate_resource_and_owner(resource_key, owner_id)
+        token = self._validate_token(fencing_token)
+        ttl = self._resolve_ttl(ttl_seconds)
+
+        with self._immediate_tx() as conn:
+            now = float(self._clock())
+            row = conn.execute(
+                "SELECT * FROM leases WHERE resource_key = ?",
+                (key,),
+            ).fetchone()
+            current = self._assert_active_fence(row, key, owner, token, now)
+
+            new_expires_at = now + ttl
+            new_renew_count = current.renew_count + 1
+            conn.execute(
+                """
+                UPDATE leases
+                SET expires_at = ?,
+                    renew_count = ?
+                WHERE resource_key = ?
+                  AND owner_id = ?
+                  AND fencing_token = ?
+                """,
+                (new_expires_at, new_renew_count, key, owner, token),
+            )
+            return LeaseRecord(
+                resource_key=key,
+                owner_id=owner,
+                fencing_token=token,
+                acquired_at=current.acquired_at,
+                expires_at=new_expires_at,
+                renew_count=new_renew_count,
+            )
+
+    def release(
+        self,
+        resource_key: str,
+        owner_id: str,
+        fencing_token: int,
+        *,
+        strict: bool = False,
+    ) -> bool:
+        """Release an active lease while preserving its sequence counter.
+
+        Returns True if the lease was deleted. If missing, expired. or superseded,
+        returns False unless ``strict=True`` (which raises StaleFenceError).
+        """
+
+        key, owner = self._validate_resource_and_owner(resource_key, owner_id)
+        token = self._validate_token(fencing_token)
+
+        with self._immediate_tx() as conn:
+            now = float(self._clock())
+            row = conn.execute(
+                "SELECT * FROM leases WHERE resource_key = ?",
+                (key,),
+            ).fetchone()
+            try:
+                self._assert_active_fence(row, key, owner, token, now)
+            except StaleFenceError:
+                if strict:
+                    raise
+                return False
+
+            conn.execute(
+                """
+                DELETE FROM leases
+                WHERE resource_key = ?
+                  AND owner_id = ?
+                  AND fencing_token = ?  
+                """,
+                (key, owner, token),
+            )
+            return True
+
+    def purge_expired(self, *, grace_seconds: float = 0.0) -> int:
+        """Delete lease rows expired at least ``grace_seconds`` ago.
+
+        Leaves ``lease_sequences`` intact so future tokens stay strictly increasing.
+        """
+        if grace_seconds < 0:
+            raise InvalidLeaseError("grace_seconds cannot be negative")
+
+        with self._immediate_tx() as conn:
+            cutoff = float(self._clock()) - float(grace_seconds)
+            cursor = conn.execute(
+                "DELETE FROM leases WHERE expires_at <= ?",
+                (cutoff,),
+            )
+            return int(cursor.rowcount)
