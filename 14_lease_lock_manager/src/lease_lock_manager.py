@@ -153,10 +153,10 @@ class LeaseLockManager:
     @staticmethod
     def _row_to_record(row: sqlite3.Row) -> LeaseRecord:
         return LeaseRecord(
-            resource_key=str(row["resouce_key"]),
+            resource_key=str(row["resource_key"]),
             owner_id=str(row["owner_id"]),
             fencing_token=int(row["fencing_token"]),
-            acquired_at=float(row["acquired-at"]),
+            acquired_at=float(row["acquired_at"]),
             expires_at=float(row["expires_at"]),
             renew_count=int(row["renew_count"]),
         )
@@ -166,4 +166,89 @@ class LeaseLockManager:
         """Create a unique owner identifier for a lock-holding worker instance."""
         clean_prefix = prefix.strip() or "worker"
         return f"{clean_prefix}-{uuid.uuid4().hex[:12]}"
+
+    def acquire(
+        self,
+        resource_key: str,
+        owner_id: str,
+        *,
+        ttl_seconds: Optional[float] = None,
+        raise_if_held: bool = False,
+    ) -> AcquireResult:
         
+        key, owner = self._validate_resource_and_owner(resource_key, owner_id)
+        ttl = self._resolve_ttl(ttl_seconds)
+
+        with self._immediate_tx() as conn:
+            now = float(self._clock())
+            row = conn.execute(
+                "SELECT * FROM leases WHERE resource_key = ?",
+                (key,),
+            ).fetchone()
+
+            if row is not None and float(row["expires_at"]) > now:
+                existing = self._row_to_record(row)
+                if raise_if_held:
+                    raise LockAlreadyHeldError(
+                        f"Resource '{key}' is held by '{existing.owner_id}' "
+                        f"until {existing.expires_at}"
+                    )
+                return AcquireResult(
+                    acquired=False,
+                    lease=existing,
+                    reason="already_held",
+                )
+            token = self._next_token(conn, key)
+            expires_at = now + ttl 
+
+            if row is None:
+                conn.execute(
+                    """
+                    INSERT INTO leases (
+                        resource_key, owner_id, fencing_token,
+                        acquired_at, expires_at, renew_count
+                    ) VALUES (?, ?, ?, ?, ?, 0)
+                    """,
+                    (key, owner, token, now, expires_at),
+                )
+                reason = "acquired"
+            else:
+                conn.execute(
+                    """
+                    UPDATE leases
+                    SET owner_id = ?,
+                        fencing_token = ?,
+                        acquired_at = ?,
+                        expires_at = ?,
+                        renew_count = 0
+                    WHERE resource_key = ?
+                    """,
+                    (owner, token, now, expires_at, key),
+                )
+                reason = "taken_over_expired"
+            
+            record = LeaseRecord(
+                resource_key=key,
+                owner_id=owner,
+                fencing_token=token,
+                acquired_at=now,
+                expires_at=expires_at,
+                renew_count=0,
+            )
+            return AcquireResult(acquired=True, lease=record, reason=reason)
+
+    def get_lease(self, resource_key: str) -> Optional[LeaseRecord]:
+        """Return the current lease row (even if expired), or None if absent."""
+        if not resource_key or not resource_key.strip():
+            raise InvalidLeaseError("resource_key must be a non-empty string")
+        key = resource_key.strip()
+
+        conn = self._connect()
+        try:
+            row = conn.execute(
+                "SELECT * FROM leases WHERE resource_key = ?",
+                (key,),
+            ).fetchone()
+            return None if row is None else self._row_to_record(row)
+        finally:
+            conn.close()
