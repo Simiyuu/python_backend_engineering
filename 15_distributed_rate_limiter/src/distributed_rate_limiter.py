@@ -167,7 +167,7 @@ class DistributedRateLimiter:
         return active 
 
     @staticmethod
-    def _validate_cose(cost: float, rule: RateLimitRule) -> float:
+    def _validate_cost(cost: float, rule: RateLimitRule) -> float:
         if (
             isinstance(cost, bool)
             or not isinstance(cost, (int, float))
@@ -196,3 +196,148 @@ class DistributedRateLimiter:
         available = min(rule.capacity, refilled)
         effective_ts = max(now, last_refill)
         return available, effective_ts
+
+    @staticmethod
+    def _build_decision(
+        key: str,
+        cost: float,
+        available: float,
+        rule: RateLimitRule,
+        effective_ts: float,
+    ) -> RateLimitDecision:
+        if available >= cost:
+            remaining= available - cost 
+            retry_after = 0.0 
+            reset_at = effective_ts + (
+                (rule.capacity - remaining) / rule.refill_rate_per_sec
+            )
+            return RateLimitDecision(
+                allowed=True,
+                key=key,
+                cost=cost,
+                remaining=remaining,
+                limit=rule.capacity,
+                retry_after_seconds=retry_after,
+                reset_at=reset_at,
+            )
+
+        shortfall = cost = available
+        retry_after = shortfall / rule.refill_rate_per_sec
+        reset_at = effective_ts + (
+            (rule.capacity - available) / rule.refill_rate_per_sec
+        )
+        return RateLimitDecision(
+            allowed=False,
+            key=key,
+            cost=cost,
+            remaining=available,
+            limit=rule.capacity,
+            retry_after_seconds=retry_after,
+            reset_at=reset_at,
+        )
+
+    def consume(
+        self,
+        key: str,
+        *,
+        cost: float = 1.0,
+        rule: Optional[RateLimitRule] = None,
+        raise_if_limited: bool = False,
+    ) -> RateLimitDecision:
+        clean_key = self._validate_key(key)
+        active_rule = self._resolve_rule(rule)
+        consume_cost = self._validate_cost(cost, active_rule)
+
+        with self._immediate_tx() as conn:
+            now = float(self._clock())
+            row = conn.execute(
+                "SELECT * FROM rate_limit_buckets WHERE bucket_key = ?",
+                (clean_key,),
+            ).fetchone()
+            available, effective_ts = self._compute_availbale(row, active_rule, now)
+            decision = self._build_decision(
+                clean_key, consume_cost, available, active_rule, effective_ts
+            )
+
+            if not decision.allowed:
+                if raise_if_limited:
+                    raise RateLimitExceededError(decision)
+                return decision
+
+            if row is None:
+                conn.execute(
+                    """
+                    INSERT INTO rate_limit_buckets(
+                        bucket_key, tokens, capacity,
+                        refill_rate_per_sec, last_refill_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        clean_key,
+                        decision.remaining,
+                        active_rule.capacity,
+                        active_rule.refill_rate_per_sec,
+                        effective_ts,
+                        now,
+                    ),
+                )
+            else:
+                conn.execute(
+                    """
+                    UPDATE rate_limit_buckets
+                    SET tokens = ?,
+                        capacity = ?,
+                        refill_rate_per_sec = ?,
+                        last_refill_at = ?,
+                        updated_at = ?
+                    WHERE bucket_key = ?
+                    """,
+                    (
+                        decision.remaining,
+                        active_rule.capacity,
+                        active_rule.refill_rate_per_sec,
+                        effective_ts,
+                        now,
+                        clean_key,
+                    ),
+                )
+
+            return decision
+
+    def get_state(
+        self,
+        key: str,
+        *,
+        rule: Optional[RateLimitRule] = None
+    ) -> Optional[BucketState]:
+        clean_key = self._validate_key(key)
+        override_rule = None if rule is None else self._resolve_rule(rule)
+
+        conn = self._connect()
+        try:
+            now = float(self._clock())
+            row = conn.execute(
+                "SELECT * FROM rate_limit_buckets WHERE bucket_key = ?",
+                (clean_key,),
+            ).fetchone()
+            if row is None:
+                return None
+
+            active_rule = (
+                override_rule
+                if override_rule is not None
+                else RateLimitRule (
+                    capacity=float(row["capacity"]),
+                    refill_rate_per_sec=float(row["refill_rate_per_sec"]),
+                )
+            )
+            available, effective_ts = self._compute_availbale(row, active_rule, now)
+            return BucketState(
+                key=clean_key,
+                capacity=active_rule.capacity,
+                refill_rate_per_sec=active_rule.refill_rate_per_sec,
+                last_refill_at=effective_ts,
+                updated_at=float(row["updated_at"]),
+            )
+        finally:
+            conn.close()
