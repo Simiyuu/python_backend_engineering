@@ -58,7 +58,7 @@ class BucketState:
     """Refilled snapshot of a key's token bucket."""
 
     key: str
-    token: float 
+    tokens: float 
     capacity: float
     refill_rate_per_sec: float 
     last_refill_at: float 
@@ -83,7 +83,7 @@ CREATE TABLE IF NOT EXISTS rate_limit_buckets (
     capacity            REAL NOT NULL,
     refill_rate_per_sec REAL NOT NULL,
     last_refill_at      REAL NOT NULL,
-    updated-at          REAL NOT NULL,
+    updated_at          REAL NOT NULL
 );
 
 CREATE INDEX IF NOT EXISTS idx_rate_limit_buckets_updated_at
@@ -125,9 +125,9 @@ class DistributedRateLimiter:
         conn = sqlite3.connect(
             self.db_path,
             timeout=max(self.busy_timeout_ms / 1000.0, 0.1),
-            isolated_level=None,
+            isolation_level=None,
         )
-        conn.row_factory = sqlite3.row_factory
+        conn.row_factory = sqlite3.Row
         conn.execute(f"PRAGMA busy_timeout = {self.busy_timeout_ms}")
         conn.execute("PRAGMA journal_mode = WAL")
         conn.execute("PRAGMA foreign_keys = ON")
@@ -155,12 +155,12 @@ class DistributedRateLimiter:
             conn.close()
 
     @staticmethod
-    def _validatw_key(key: str) -> str:
+    def _validate_key(key: str) -> str:
         if not isinstance(key, str) or not key.strip():
             raise InvalidRateLimitError("key must be a non-empty string")
         return key.strip()
 
-    def _resolve_rul(self, rule: Optional[RateLimitRule]) -> RateLimitRule:
+    def _resolve_rule(self, rule: Optional[RateLimitRule]) -> RateLimitRule:
         active = self.default_rule if rule is None else rule 
         if not isinstance(active, RateLimitRule):
             raise InvalidRateLimitError("rule must be a RateLimitRule instance")
@@ -221,7 +221,7 @@ class DistributedRateLimiter:
                 reset_at=reset_at,
             )
 
-        shortfall = cost = available
+        shortfall = cost - available
         retry_after = shortfall / rule.refill_rate_per_sec
         reset_at = effective_ts + (
             (rule.capacity - available) / rule.refill_rate_per_sec
@@ -334,6 +334,7 @@ class DistributedRateLimiter:
             available, effective_ts = self._compute_availbale(row, active_rule, now)
             return BucketState(
                 key=clean_key,
+                tokens=available,
                 capacity=active_rule.capacity,
                 refill_rate_per_sec=active_rule.refill_rate_per_sec,
                 last_refill_at=effective_ts,
@@ -341,3 +342,67 @@ class DistributedRateLimiter:
             )
         finally:
             conn.close()
+
+    def peek(
+        self,
+        key: str,
+        *,
+        cost: float = 1.0,
+        rule: Optional[RateLimitRule] = None,
+    ) -> RateLimitDecision:
+        clean_key = self._validate_key(key)
+        override_rule = None if rule is None else self._resolve_rul(rule)
+
+        conn = self._connect()
+        try: 
+            now = float(self._clock())
+            row = conn.execute(
+                "SELECT * FROM rate_limit_buckets WHERE bucket_key = ?",
+                (clean_key,),
+            ).fetchone()
+
+            if override_rule is not None:
+                active_rule = override_rule
+            elif row is not None:
+                active_rule = RateLimitRule(
+                    capacity=float(row["capacity"]),
+                    refill_rate_per_sec=float(row["refill_rate_per_sec"]),
+                )
+            else:
+                active_rule = self.default_rule
+
+            consume_cost = self._validate_cost(cost, active_rule)
+            available, effective_ts = self._compute_availbale(row, active_rule, now)
+            return self._build_decision(
+                clean_key, consume_cost, available, active_rule, effective_ts
+            )
+        finally:
+            conn.close()
+
+    def reset(self, key: str) -> bool:
+        clean_key = self._validate_key(key)
+
+        with self._immediate_tx() as conn:
+            cursor = conn.execute(
+                "DELETE FROM rate_limit_buckets WHERE bucket_key = ?",
+                (clean_key,),
+            )
+            return cursor.rowcount > 0
+
+    def purge_idle(self, *, idle_seconds: float = 3600.0) -> int:
+        if (
+            isinstance(idle_seconds, bool)
+            or not isinstance(idle_seconds, (int, float))
+            or not math.isfinite(idle_seconds)
+            or idle_seconds < 0
+        ):
+            raise InvalidRateLimitError("idle_seconds must be a finite number >= 0")
+
+        with self._immediate_tx() as conn:
+            cutoff = float(self._clock()) - float(idle_seconds)
+            cursor = conn.execute(
+                "DELETE FROM rate_limit_buckets WHERE updated_at <= ?",
+                (cutoff,),
+            )
+            return int(cursor.rowcount)
+            
